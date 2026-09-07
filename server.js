@@ -9,10 +9,59 @@ import TurndownService from "turndown";
 // ── Config ──────────────────────────────────────────────────────────────────
 
 const HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-  "Accept-Language": "en-US,en;q=0.9",
+   "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+   "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+   "Accept-Language": "en-US,en;q=0.9",
 };
+
+// ── Cookie-based Auth ───────────────────────────────────────────────────────
+
+const COOKIE_DOMAINS = {
+  reddit: process.env.REDDIT_COOKIES || "",
+  linkedin: process.env.LINKEDIN_COOKIES || "",
+};
+
+function getCookieHeader(domain) {
+  const cookies = COOKIE_DOMAINS[domain];
+  return cookies || "";
+}
+
+function getAuthHeaders(domain) {
+  const headers = { ...HEADERS };
+  const cookies = getCookieHeader(domain);
+  if (cookies) {
+    headers["Cookie"] = cookies;
+  }
+  return headers;
+}
+
+/**
+ * Fetch a URL with cookie-based auth when available.
+ * Falls back to unauthenticated fetch.
+ */
+async function fetchUrl(url, retries = 2) {
+  let domain = "";
+  try {
+    const u = new URL(url);
+    domain = u.hostname.replace("www.", "").replace("old.", "");
+    // Map subdomains
+    if (domain.startsWith("old.")) domain = domain.replace("old.", "");
+  } catch { /* not a valid URL, fallback to unauthenticated */ }
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const headers = getAuthHeaders(domain);
+      const resp = await fetch(url, { headers, redirect: "follow" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const html = await resp.text();
+      if (html.length < 500) throw new Error("Response too short, likely blocked");
+      return { html, domain, authenticated: !!COOKIE_DOMAINS[domain] };
+    } catch (err) {
+      if (attempt === retries) throw err;
+      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+    }
+  }
+}
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -31,21 +80,6 @@ turndown.addRule("stripAttrs", {
   filter: (node) => node.nodeType === 1 && (node.hasAttribute("class") || node.hasAttribute("id") || node.hasAttribute("style")),
   replacement: (content, node) => node.textContent,
 });
-
-async function fetchUrl(url, retries = 2) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const resp = await fetch(url, { headers: HEADERS, redirect: "follow" });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const html = await resp.text();
-      if (html.length < 500) throw new Error("Response too short, likely blocked");
-      return html;
-    } catch (err) {
-      if (attempt === retries) throw err;
-      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
-    }
-  }
-}
 
 function extractMainContent(html) {
   const $ = cheerio.load(html);
@@ -85,13 +119,22 @@ function htmlToMarkdown(html) {
 }
 
 async function processUrl(url) {
-  const html = await fetchUrl(url);
-  const contentHtml = extractMainContent(html);
+  const result = await fetchUrl(url);
+  const contentHtml = extractMainContent(result.html);
   const markdown = htmlToMarkdown(contentHtml);
-  return { url, markdown, success: true };
+  return { url, markdown, success: true, authenticated: result.authenticated };
 }
 
-// ── Reddit API Helpers ──────────────────────────────────────────────────────
+// ── Reddit Helpers ──────────────────────────────────────────────────────────
+
+/**
+ * Reddit JSON API returns an array: [{ kind: "Listing", data: { children: [...] } }]
+ * Normalize to just the `data` object so existing code works unchanged.
+ */
+function normalizeRedditData(raw) {
+  if (Array.isArray(raw) && raw.length > 0 && raw[0].data) return raw[0].data;
+  return raw;
+}
 
 function parseRedditUrl(url) {
   const newMatch = url.match(/reddit\.com\/r\/([^/]+)\/comments\/([^/]+)/i);
@@ -109,13 +152,32 @@ function parseRedditUrl(url) {
   return null;
 }
 
-function getRedditAuthHeader() {
-  const clientId = process.env.REDDIT_CLIENT_ID || "pullmd";
-  return `Bearer ${clientId}`;
-}
-
 async function fetchRedditPost(subreddit, postId) {
-  const auth = getRedditAuthHeader();
+  // Priority 1: Reddit cookies (works with real session)
+  if (COOKIE_DOMAINS.reddit) {
+    const urls = [
+      `https://www.reddit.com/r/${subreddit}/comments/${postId}/.json`,
+      `https://oauth.reddit.com/r/${subreddit}/comments/${postId}.json`,
+    ];
+    for (const url of urls) {
+      try {
+        const resp = await fetch(url, {
+          headers: { ...getAuthHeaders("reddit"), "Accept": "application/json" },
+        });
+        if (resp.ok) {
+          const raw = await resp.json();
+          const data = normalizeRedditData(raw);
+          if (data?.children?.length > 0) {
+            return { success: true, data, authenticated: true };
+          }
+        }
+      } catch { /* try next URL */ }
+    }
+  }
+
+  // Priority 2: Reddit API with client ID (unauthenticated)
+  const clientId = process.env.REDDIT_CLIENT_ID || "pullmd";
+  const auth = `Bearer ${clientId}`;
   const urls = [
     `https://oauth.reddit.com/r/${subreddit}/comments/${postId}.json`,
     `https://www.reddit.com/r/${subreddit}/comments/${postId}/.json`,
@@ -127,7 +189,7 @@ async function fetchRedditPost(subreddit, postId) {
         headers: { ...HEADERS, "Authorization": auth, "Accept": "application/json" },
       });
       if (resp.ok) {
-        const data = await resp.json();
+        const data = normalizeRedditData(await resp.json());
         return { success: true, data };
       }
       if (resp.status === 403) {
@@ -135,7 +197,7 @@ async function fetchRedditPost(subreddit, postId) {
           headers: { ...HEADERS, "Accept": "application/json" },
         });
         if (resp2.ok) {
-          const data = await resp2.json();
+          const data = normalizeRedditData(await resp2.json());
           return { success: true, data, unauthenticated: true };
         }
       }
@@ -145,16 +207,34 @@ async function fetchRedditPost(subreddit, postId) {
 }
 
 async function searchReddit(query, subreddit, maxResults = 5) {
-  const auth = getRedditAuthHeader();
+  // Priority 1: Reddit cookies
+  if (COOKIE_DOMAINS.reddit) {
+    const rParam = subreddit ? `&sr=r/${subreddit}` : "";
+    const url = `https://oauth.reddit.com/search.json?q=${encodeURIComponent(query)}&sort=relevance&limit=${Math.min(maxResults, 25)}${rParam}`;
+    try {
+      const resp = await fetch(url, {
+        headers: { ...getAuthHeaders("reddit"), "Accept": "application/json" },
+      });
+      if (resp.ok) {
+        const data = normalizeRedditData(await resp.json());
+        if (data?.children?.length > 0) {
+          return { success: true, data, authenticated: true };
+        }
+      }
+    } catch { /* fall through to unauthenticated */ }
+  }
+
+  // Priority 2: Unauthenticated
+  const auth = process.env.REDDIT_CLIENT_ID || "pullmd";
   const rParam = subreddit ? `&sr=r/${subreddit}` : "";
   const url = `https://oauth.reddit.com/search.json?q=${encodeURIComponent(query)}&sort=relevance&limit=${Math.min(maxResults, 25)}${rParam}`;
 
   try {
     const resp = await fetch(url, {
-      headers: { ...HEADERS, "Authorization": auth, "Accept": "application/json" },
+      headers: { ...HEADERS, "Authorization": `Bearer ${auth}`, "Accept": "application/json" },
     });
     if (resp.ok) {
-      const data = await resp.json();
+      const data = normalizeRedditData(await resp.json());
       return { success: true, data };
     }
     if (resp.status === 403) {
@@ -171,12 +251,12 @@ async function searchReddit(query, subreddit, maxResults = 5) {
 }
 
 function redditDataToMarkdown(data, maxDepth = 2, maxComments = 20) {
-  if (!data || !data.data || !data.data.children || data.data.children.length === 0) {
+  if (!data || !data.children || data.children.length === 0) {
     return "No post data found.";
   }
 
-  const post = data.data.children[0].data;
-  const comments = data.data.children.slice(1);
+  const post = data.children[0].data;
+  const comments = data.children.slice(1);
   let md = "";
 
   md += `# ${post.title || "Untitled"}\n\n`;
@@ -199,7 +279,7 @@ function redditDataToMarkdown(data, maxDepth = 2, maxComments = 20) {
       for (const node of nodes) {
         if (!node || !node.data) continue;
         if (count >= maxComments) return;
-        const indent = "   ".repeat(Math.min(depth, maxDepth));
+        const indent = "    ".repeat(Math.min(depth, maxDepth));
         const c = node.data;
         const cScore = c.score ?? 0;
         const cAuthor = c.author || "unknown";
@@ -238,6 +318,40 @@ async function redditPostViaDuckDuckGo(subreddit, postId) {
   }
 }
 
+// ── LinkedIn Helpers ────────────────────────────────────────────────────────
+
+function parseLinkedInUrl(url) {
+  // Extract username from various LinkedIn URL formats
+  // https://www.linkedin.com/in/username/
+  // https://linkedin.com/in/username
+  const match = url.match(/linkedin\.com\/in\/([^/?#]+)/i);
+  if (match) {
+    return { username: match[1] };
+  }
+  // https://www.linkedin.com/company/name/
+  const companyMatch = url.match(/linkedin\.com\/company\/([^/?#]+)/i);
+  if (companyMatch) {
+    return { type: "company", name: companyMatch[1] };
+  }
+  return null;
+}
+
+async function fetchLinkedInProfile(username) {
+  const url = `https://www.linkedin.com/in/${username}`;
+  const result = await fetchUrl(url);
+  const contentHtml = extractMainContent(result.html);
+  const markdown = htmlToMarkdown(contentHtml);
+  return { url, markdown, authenticated: result.authenticated };
+}
+
+async function fetchLinkedInCompany(companyName) {
+  const url = `https://www.linkedin.com/company/${companyName}`;
+  const result = await fetchUrl(url);
+  const contentHtml = extractMainContent(result.html);
+  const markdown = htmlToMarkdown(contentHtml);
+  return { url, markdown, authenticated: result.authenticated };
+}
+
 // ── MCP Server ──────────────────────────────────────────────────────────────
 
 const server = new McpServer({
@@ -250,7 +364,7 @@ server.registerTool(
   "pullmd_fetch",
   {
     title: "PullMD Fetch",
-    description: "Fetch a URL and return clean markdown. Handles Reddit, Substack, LinkedIn, and general web pages. Automatically extracts main content, strips noise, and converts to markdown.",
+    description: "Fetch a URL and return clean markdown. Handles Reddit, Substack, LinkedIn, and general web pages. Automatically extracts main content, strips noise, and converts to markdown. If cookies are configured (REDDIT_COOKIES or LINKEDIN_COOKIES), uses them for authenticated fetches.",
     inputSchema: z.object({
       url: z.string().describe("The full URL to fetch"),
       max_length: z.number().optional().default(20000).describe("Max markdown output length (characters). Default 20000."),
@@ -260,7 +374,10 @@ server.registerTool(
     try {
       const result = await processUrl(url);
       const content = result.markdown.slice(0, max_length);
-      return { content: [{ type: "text", text: content }] };
+      const authNote = result.authenticated
+        ? "\n\n*Note: Using authenticated fetch with configured cookies.*"
+        : "";
+      return { content: [{ type: "text", text: content + authNote }] };
     } catch (err) {
       return {
         content: [{ type: "text", text: `Error fetching ${url}: ${err.message}` }],
@@ -286,15 +403,16 @@ server.registerTool(
       const results = await Promise.all(urls.map(async (url) => {
         try {
           const result = await processUrl(url);
-          return { url, markdown: result.markdown.slice(0, max_length), success: true };
+          return { url, markdown: result.markdown.slice(0, max_length), success: true, authenticated: result.authenticated };
         } catch (err) {
           return { url, markdown: `Error: ${err.message}`, success: false };
         }
       }));
 
-      const output = results.map((r) =>
-        `---\nURL: ${r.url}\nStatus: ${r.success ? "OK" : "FAILED"}\n---\n${r.markdown}\n`
-      ).join("\n");
+      const output = results.map((r) => {
+        const authNote = r.authenticated ? " (authenticated)" : "";
+        return `---\nURL: ${r.url}\nStatus: ${r.success ? "OK" : "FAILED"}${authNote}\n---\n${r.markdown}\n`;
+      }).join("\n");
 
       return { content: [{ type: "text", text: output }] };
     } catch (err) {
@@ -362,7 +480,7 @@ server.registerTool(
   "pullmd_reddit",
   {
     title: "PullMD Reddit",
-    description: "Fetch a Reddit post with comments, or search Reddit. Falls back to DuckDuckGo scraping if Reddit API is unavailable. Handles both new and old Reddit URL formats.",
+    description: "Fetch a Reddit post with comments, or search Reddit. Uses configured REDDIT_COOKIES for authenticated access (preferred), falls back to DuckDuckGo scraping if no cookies are set. Handles both new and old Reddit URL formats.",
     inputSchema: z.object({
       url: z.string().optional().describe("Reddit post URL to fetch, e.g. https://reddit.com/r/macapps/comments/1svo4md/..."),
       search: z.string().optional().describe("Search query to run on Reddit"),
@@ -387,7 +505,7 @@ server.registerTool(
         const result = await fetchRedditPost(parsed.subreddit, parsed.postId);
         const markdown = redditDataToMarkdown(result.data, max_depth, max_comments);
 
-        if (result.unauthenticated || !result.data?.data?.children?.length) {
+        if (result.unauthenticated || !result.data?.children?.length) {
           const ddgFallback = await redditPostViaDuckDuckGo(parsed.subreddit, parsed.postId);
           if (ddgFallback) {
             return { content: [{ type: "text", text: ddgFallback }] };
@@ -436,14 +554,67 @@ server.registerTool(
   }
 );
 
-// Helper: convert search results to markdown
+// Tool: pullmd_linkedin — fetch a LinkedIn profile or company page
+server.registerTool(
+  "pullmd_linkedin",
+  {
+    title: "PullMD LinkedIn",
+    description: "Fetch a LinkedIn profile or company page as clean markdown. Requires LINKEDIN_COOKIES to be set in the MCP config for authenticated access. Public pages (like company pages with limited info) may work without cookies, but full profiles require authentication.",
+    inputSchema: z.object({
+      url: z.string().optional().describe("LinkedIn URL to fetch, e.g. https://www.linkedin.com/in/username/"),
+      username: z.string().optional().describe("LinkedIn username (e.g., 'john-doe' for https://linkedin.com/in/john-doe)"),
+      company: z.string().optional().describe("LinkedIn company name (e.g., 'google' for https://linkedin.com/company/google)"),
+      max_length: z.number().optional().default(15000).describe("Max markdown output length (characters). Default 15000."),
+    }),
+  },
+  async ({ url, username, company, max_length }) => {
+    try {
+      // Priority: URL > username > company
+      if (url) {
+        const parsed = parseLinkedInUrl(url);
+        if (!parsed) {
+          return {
+            content: [{ type: "text", text: "Could not parse LinkedIn URL. Expected format: https://www.linkedin.com/in/username/" }],
+            isError: true,
+          };
+        }
+        if (parsed.type === "company") {
+          const result = await fetchLinkedInCompany(parsed.name);
+          return { content: [{ type: "text", text: result.markdown.slice(0, max_length) }] };
+        }
+        const result = await fetchLinkedInProfile(parsed.username);
+        return { content: [{ type: "text", text: result.markdown.slice(0, max_length) }] };
+      }
+      if (username) {
+        const result = await fetchLinkedInProfile(username);
+        return { content: [{ type: "text", text: result.markdown.slice(0, max_length) }] };
+      }
+      if (company) {
+        const result = await fetchLinkedInCompany(company);
+        return { content: [{ type: "text", text: result.markdown.slice(0, max_length) }] };
+      }
+
+      return {
+        content: [{ type: "text", text: "Provide a LinkedIn URL, username, or company name." }],
+        isError: true,
+      };
+    } catch (err) {
+      return {
+        content: [{ type: "text", text: `LinkedIn fetch error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// Helper: convert Reddit search results to markdown
 function redditSearchResultsToMarkdown(data, maxResults = 5) {
-  if (!data || !data.data || !data.data.children || data.data.children.length === 0) {
+  if (!data || !data.children || data.children.length === 0) {
     return "No search results found.";
   }
 
   let md = "";
-  const results = data.data.children.slice(0, maxResults);
+  const results = data.children.slice(0, maxResults);
   for (const child of results) {
     const post = child.data;
     md += `### ${post.title || "Untitled"}\n`;
